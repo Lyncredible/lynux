@@ -5,6 +5,7 @@ pub mod cred;
 pub mod exit;
 pub mod itimer;
 pub mod ptrace;
+pub mod rt;
 pub mod signal;
 pub mod switch;
 pub mod wait;
@@ -730,9 +731,6 @@ struct Sched {
     runq: VecDeque<Arc<Task>>,
 }
 
-/// The timer runs at 1000 Hz.
-pub const RR_SLICE_MS: u32 = 100;
-
 impl Sched {
     /// Highest RT priority first, then the ordinary round-robin queue.
     /// Preemption by a higher priority preserves a task's place among
@@ -1119,6 +1117,9 @@ fn kick(cpus: u64, priority: u32) {
             continue;
         }
         let cpu = crate::smp::cpu(i);
+        if cpu.rt_throttled.load(Ordering::Relaxed) {
+            continue;
+        }
         if cpu.idle_now.load(Ordering::SeqCst) {
             target = Some(cpu.id);
             break;
@@ -1242,9 +1243,15 @@ fn dispatch(yielding: bool) {
             prev.set_state(State::Runnable);
         }
         let bit = 1u64 << cpu.id;
-        let stay = requeue && prev.affinity.load(Ordering::Relaxed) & bit != 0;
         let (policy, priority) = *prev.sched.lock();
-        let expired = policy & 0xff == 2 && prev.rr_ticks.load(Ordering::Relaxed) >= RR_SLICE_MS;
+        let was_rt = cpu.rt_priority.load(Ordering::Relaxed) != 0;
+        let throttled = cpu.sched().rt_budget.charge(was_rt);
+        cpu.rt_throttled.store(throttled, Ordering::Relaxed);
+        let stay = requeue
+            && prev.affinity.load(Ordering::Relaxed) & bit != 0
+            && (!throttled || priority == 0);
+        let expired = policy & 0xff == 2
+            && prev.rr_ticks.load(Ordering::Relaxed) >= rt::SLICE_MS.load(Ordering::Relaxed);
         if expired {
             prev.rr_ticks.store(0, Ordering::Relaxed);
         }
@@ -1262,6 +1269,7 @@ fn dispatch(yielding: bool) {
             }
             if (t.on_cpu.load(Ordering::Acquire) && !Arc::ptr_eq(t, &prev))
                 || t.affinity.load(Ordering::Relaxed) & bit == 0
+                || (throttled && t.sched.lock().1 != 0)
             {
                 i += 1;
                 continue;
@@ -1490,10 +1498,15 @@ pub fn tick(bsp: bool) {
     }
     let c = crate::smp::this_cpu();
     let n = c.ticks.fetch_add(1, Ordering::Relaxed) + 1;
-    let expired = c.rt_priority.load(Ordering::Relaxed) != 0
+    let running_rt = c.rt_priority.load(Ordering::Relaxed) != 0;
+    let throttled = c.rt_throttled.load(Ordering::Relaxed);
+    let budget_changed =
+        (running_rt || throttled) && c.sched().rt_budget.charge(running_rt) != throttled;
+    let expired = running_rt
         && current().sched.lock().0 & 0xff == 2
-        && current().rr_ticks.fetch_add(1, Ordering::Relaxed) + 1 >= RR_SLICE_MS;
-    if n.is_multiple_of(10) || expired {
+        && current().rr_ticks.fetch_add(1, Ordering::Relaxed) + 1
+            >= rt::SLICE_MS.load(Ordering::Relaxed);
+    if n.is_multiple_of(10) || expired || budget_changed {
         c.need_resched.store(true, Ordering::Relaxed);
     }
 }

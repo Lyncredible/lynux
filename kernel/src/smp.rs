@@ -22,6 +22,7 @@ pub struct CpuSched {
     pub requeue: bool,
     /// Keep the previous task ahead of equal-priority peers.
     pub requeue_front: bool,
+    pub rt_budget: crate::task::rt::Budget,
 }
 
 pub const EV_MINFLT: usize = 0;
@@ -45,6 +46,7 @@ pub struct PerCpu {
     pub idle_now: AtomicBool,
     /// Dispatch priority, 0 for a fair or idle task.
     pub rt_priority: AtomicU32,
+    pub rt_throttled: AtomicBool,
     /// Ticks of this CPU's scheduler timer.
     pub ticks: AtomicU64,
     /// Ticks spent in user, system and idle (for /proc/stat).
@@ -97,6 +99,7 @@ impl PerCpu {
             need_resched: AtomicBool::new(false),
             idle_now: AtomicBool::new(false),
             rt_priority: AtomicU32::new(0),
+            rt_throttled: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             stat: [const { AtomicU64::new(0) }; 3],
             charged_at: AtomicU64::new(0),
@@ -110,6 +113,7 @@ impl PerCpu {
                 prev: None,
                 requeue: false,
                 requeue_front: false,
+                rt_budget: crate::task::rt::Budget::new(),
             }),
             tss: UnsafeCell::new(Tss::new()),
             io_bitmap: UnsafeCell::new(None),

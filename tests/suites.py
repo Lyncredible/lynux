@@ -3296,6 +3296,20 @@ def register(test):
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("execargs", "init=/tests/execargs", ["bytes and empty argv ok", "string and vector limits ok",
          "shared stack budget ok", "TEST PASS execargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("rtslice", "init=/tests/rtslice", [
+        '25: 2 ok read 25 interval 0.025000000',
+        '1500: 4 ok read 1500 interval 1.500000000',
+        '0: 1 ok read 100 interval 0.100000000',
+        '-1: 2 ok read 100 interval 0.100000000',
+        '2147483648: -1 EINVAL read 100 interval 0.100000000',
+        '0x10: 4 ok read 16 interval 0.016000000',
+        '7 bad: 2 ok read 7 interval 0.007000000',
+        '75: 2 ok read 75 interval 0.075000000',
+        '100: 3 ok read 100 interval 0.100000000',
+        'RR peer ran 1',
+        'fair child ran 1',
+        'TEST PASS rtslice',
+    ], initrd="build/rootfs-base.cpio")
     test("rtdispatch", "init=/tests/rtdispatch", [
         'lower after yield 0',
         'equal after ticks 0',

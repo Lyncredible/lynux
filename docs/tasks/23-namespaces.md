@@ -28,7 +28,12 @@ as on Linux.
   can preempt a lower priority. A core dumper sleeps for its siblings.
   `rtdispatch` checks wakeup, yield, preemption and demotion against Linux
   on one CPU. `fatalsig` also relies on this ordering.
-- [ ] Real-time bandwidth limits and the configurable RR interval.
+- [x] Apply the per-CPU real-time budget from `sched_rt_period_us` and
+  `sched_rt_runtime_us`. A negative runtime disables throttling. Changing
+  `sched_rr_timeslice_ms` affects dispatch and `sched_rr_get_interval`.
+  `rtslice` exercises the sysctl parser, RR peer rotation and progress
+  for fair tasks on a CPU with RT work.
+- [ ] RT runtime sharing across CPUs and per-cgroup bandwidth control.
 - [ ] Weight fair tasks by nice and account for SCHED_IDLE and SCHED_BATCH
   in dispatch. The fair class still uses round-robin dispatch.
 - Limits: namespaces belong to the process, so a multithreaded process

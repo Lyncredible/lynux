@@ -835,7 +835,10 @@ pub fn sys_sched_rr_get_interval(pid: u32, ts: u64) -> KResult<u64> {
     // As Linux: RR_TIMESLICE for SCHED_RR, none for SCHED_FIFO, and a fair
     // task's slice in whole jiffies (HZ 1000).
     let ns = match pol & !SCHED_RESET_ON_FORK {
-        2 => i64::from(crate::task::RR_SLICE_MS) * 1_000_000,
+        2 => {
+            i64::from(crate::task::rt::SLICE_MS.load(core::sync::atomic::Ordering::Relaxed))
+                * 1_000_000
+        }
         1 => 0,
         _ => (fair_slice_ns() / 1_000_000 * 1_000_000) as i64,
     };
