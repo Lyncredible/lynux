@@ -155,8 +155,14 @@ type x command):
   matches Linux. Raw sockets read the IP header as it came; echo replies have
   the request's TOS.
 - [ ] IP and IPv6 options on raw sockets have no effect.
-- [ ] UDP sockets don't tell IPV6_FLOWINFO, IPV6_2292* or IP_CHECKSUM; no
-  socket tells IP options, extension headers or fragment sizes.
+- [x] UDP sockets tell IPV6_FLOWINFO (the traffic class and flow label as
+  they came, when not zero), IPV6_2292PKTINFO and IPV6_2292HOPLIMIT, in
+  Linux's order. Test `udpflow` matches Linux (its automatic flow labels
+  off).
+- [ ] No flow label goes out: neither automatic ones (net.ipv6.auto_flowlabels)
+  nor those asked for with IPV6_FLOWINFO_SEND; multicast datagrams carry no
+  IPV6_FLOWINFO; no socket tells IP options, extension headers or fragment
+  sizes, nor UDP IP_CHECKSUM (none on lo in Linux either).
 - [x] TCP_INFO, from counts smoltcp keeps (`net/tcpinfo.rs`). Test: `tcpinfo`
   (matches Linux).
 - [x] TCP connect called again, disconnects (connect to AF_UNSPEC), shutdown
