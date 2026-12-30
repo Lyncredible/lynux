@@ -59,10 +59,12 @@ int main(void) {
     { unsigned char z[64] = {0}; z[0] = 1, z[6] = 34, z[8] = 2; memcpy(z + 22, "\x08\x00", 2); unsigned char ic[] = {0x45, 0, 0, 28, 0, 0, 0x40, 0, 64, 1, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1, 8, 0, 0, 0, 0x12, 0x34, 0, 1}; memcpy(z + 24, ic, sizeof ic); unsigned t = 0; for (int i = 0; i < 20; i += 2) t += z[24 + i] << 8 | z[25 + i]; t = (t & 0xffff) + (t >> 16); t = ~t & 0xffff; z[34] = t >> 8, z[35] = t;
       n = sendto(p, z, 24 + sizeof ic, 0, (void *)&to, sizeof to); printf("  an echo, its checksum asked for: %d\n", n); drain(p, "seen", 10); }
     /* Receive rings place the virtio header immediately before tp_mac. */
-    for (int v = TPACKET_V1; v <= TPACKET_V2; v++) {
+    for (int i = 0; i < 4; i++) {
+        int v = i % 2;
+        unsigned frame = i < 2 ? 2048 : 64;
         int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP));
         int sz = v == TPACKET_V1 ? 10 : 12;
-        struct tpacket_req req = {4096, 1, 2048, 2};
+        struct tpacket_req req = {4096, 1, frame, 4096 / frame};
         if (bind(fd, (void *)&a, sizeof a) ||
             setsockopt(fd, SOL_PACKET, PACKET_VERSION, &v, sizeof v) ||
             setsockopt(fd, SOL_PACKET, PACKET_VNET_HDR_SZ, &sz, sizeof sz) ||
@@ -79,7 +81,7 @@ int main(void) {
         if (mac < sz || mac > 2000) return 1;
         printf("  ring V%d mac %d net %d snap %u\n", v + 1, mac,
                v ? h2->tp_net : h->tp_net, v ? h2->tp_snaplen : h->tp_snaplen);
-        head("ring", page + mac - sz, sz, sz);
+        if (mac + 14 <= frame) head("ring", page + mac - sz, sz, sz);
         munmap(page, 4096);
         close(fd);
     }

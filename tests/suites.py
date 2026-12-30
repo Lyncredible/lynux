@@ -33732,6 +33732,8 @@ def register(test):
         '  ring: 10 bytes, header 01 00 00 00 00 00 22 00 06 00, ethertype 0800',
         '  ring V2 mac 78 net 92 snap 47',
         '  ring: 12 bytes, header 00 00 01 00 00 00 00 00 22 00 06 00, ethertype 0800',
+        '  ring V1 mac 76 net 90 snap 0',
+        '  ring V2 mac 78 net 92 snap 0',
         'TEST PASS vnethdr',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("sockdiag", "init=/tests/sockdiag", [

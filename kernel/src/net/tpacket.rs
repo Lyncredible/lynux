@@ -279,10 +279,13 @@ impl Ring {
         if extra != 0 {
             // Linux reserves the configured size but places the basic
             // virtio_net_hdr immediately before tp_mac even for size 12.
-            if mac > self.frame_size || net > u16::MAX as u32 {
+            if net > u16::MAX as u32 {
                 return false;
             }
-            self.write(base + mac - 10, &c.vnet[..10]);
+            // A short frame still publishes the descriptor with snaplen 0.
+            if mac <= self.frame_size {
+                self.write(base + mac - 10, &c.vnet[..10]);
+            }
         }
         let snap = (c.data.len() as u32).min(self.frame_size.saturating_sub(mac));
         self.write(base + mac, &c.data[..snap as usize]);
