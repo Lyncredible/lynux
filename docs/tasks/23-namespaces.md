@@ -22,7 +22,22 @@ as on Linux.
   ioprio_get/set (RT class needs CAP_SYS_ADMIN or CAP_SYS_NICE).
   setpriority permission rules (EPERM for others, EACCES for lowering nice).
   Policy and RT priority are per thread; nice and ioprio are per process.
-  The scheduler stays round-robin for every policy.
+- [x] Run FIFO and RR tasks in descending real-time priority on an
+  allowed CPU. A FIFO task keeps its position across preemption. Yield
+  rotates peers, and RR rotates on slice expiry. Wakeup and policy changes
+  can preempt a lower priority. A core dumper sleeps for its siblings.
+  `rtdispatch` checks wakeup, yield, preemption and demotion against Linux
+  on one CPU. `fatalsig` also relies on this ordering.
+- [x] Apply the per-CPU real-time budget from `sched_rt_period_us` and
+  `sched_rt_runtime_us`. A negative runtime disables throttling. Changing
+  `sched_rr_timeslice_ms` affects dispatch and `sched_rr_get_interval`.
+  `rtslice` exercises the sysctl parser, RR peer rotation and progress
+  for fair tasks on a CPU with RT work. `make test-rt` checks accounting
+  across short periods with fixed tick times, including overshoot and idle
+  time. It is included in `make test`.
+- [ ] RT runtime sharing across CPUs and per-cgroup bandwidth control.
+- [ ] Weight fair tasks by nice and account for SCHED_IDLE and SCHED_BATCH
+  in dispatch. The fair class still uses round-robin dispatch.
 - Limits: namespaces belong to the process, so a multithreaded process
   can't unshare or join them (EINVAL), and CLONE_THREAD can't create them.
   Cgroup namespaces exist only as the initial one (EINVAL to create).

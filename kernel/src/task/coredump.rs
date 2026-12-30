@@ -228,6 +228,9 @@ impl Seg {
     }
 }
 
+/// Woken when a sibling has entered its exit path.
+pub static PARKED: super::wait::WaitQueue = super::wait::WaitQueue::new();
+
 /// Woken when a dump is done.
 pub static DONE: super::wait::WaitQueue = super::wait::WaitQueue::new();
 
@@ -274,10 +277,10 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
         threads.retain(|x| !x.parked.load(Ordering::SeqCst));
         super::exit::kill_others();
         for th in threads.iter().filter(|x| x.tid() != t.tid()) {
-            // Dead, or waiting for the dump to be done.
-            while th.state() != super::State::Dead && !th.parked.load(Ordering::SeqCst) {
-                super::yield_now();
-            }
+            // A FIFO dumper must sleep to let lower-priority siblings exit.
+            let _ = super::wait::wait_event(&[&PARKED], None, false, || {
+                th.parked.load(Ordering::SeqCst).then_some(())
+            });
             th.wait_inactive();
         }
     }

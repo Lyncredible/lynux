@@ -37,7 +37,7 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 20 | [Block devices + ext2/ext3 filesystem](tasks/20-ext.md) | [x] |
 | 21 | [Event APIs: epoll, inotify, openat2, pidfd](tasks/21-events.md) and [waitid (52)](tasks/52-waitid.md) | [x] |
 | 22 | [File permissions, capabilities](tasks/22-perms.md) | [x] |
-| 23 | [Namespaces, scheduling attributes](tasks/23-namespaces.md) | [~] |
+| 23 | [Namespaces, scheduling policy and dispatch](tasks/23-namespaces.md) | [~] |
 | 24 | [Everyday tools: dmesg, vmstat, archivers](tasks/24-tools.md) | [~] |
 | 25 | [Minimal sysfs (lscpu, lsblk)](tasks/25-sysfs.md) | [~] |
 | 26 | [Debugging: gdb](tasks/26-debugging.md) | [x] |

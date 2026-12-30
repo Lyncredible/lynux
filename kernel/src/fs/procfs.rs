@@ -8366,7 +8366,6 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         "kernel/ns_last_pid"
             | "kernel/cad_pid"
             | "kernel/ftrace_dump_on_oops"
-            | "kernel/sched_rr_timeslice_ms"
             | "kernel/tainted"
             | "kernel/tracepoint_printk"
             | "kernel/usermodehelper/bset"
@@ -8396,6 +8395,7 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         let rt = name == "kernel/sched_rt_period_us" || name == "kernel/sched_rt_runtime_us";
         let uclamp = name == "kernel/sched_util_clamp_min" || name == "kernel/sched_util_clamp_max";
         let paired = rt
+            || name == "kernel/sched_rr_timeslice_ms"
             || uclamp
             || name.starts_with("kernel/sched_deadline_period_")
             || name.starts_with("kernel/kexec_load_limit_");
@@ -8443,6 +8443,7 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
                 (rt_value("kernel/sched_rt_period_us", 1_000_000), v)
             };
             rt_validate(period, runtime)?;
+            task::rt::set_limits(period as u32, runtime as i32);
         }
         // Linux sysctl_sched_uclamp_handler: the minimum stays at or
         // under the maximum, else EINVAL.
@@ -8463,6 +8464,12 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
             } else {
                 v
             };
+        }
+        if name == "kernel/sched_rr_timeslice_ms" {
+            if cur[0] <= 0 {
+                cur[0] = i128::from(task::rt::DEFAULT_SLICE);
+            }
+            task::rt::SLICE_MS.store(cur[0] as u32, core::sync::atomic::Ordering::Relaxed);
         }
         if def == "@printk" {
             for (l, v) in crate::console::LEVELS.iter().zip(&cur) {

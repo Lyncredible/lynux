@@ -2,7 +2,7 @@ KERNEL := target/x86_64-unknown-none/release/lynux
 INITRD ?=
 CMDLINE ?=
 
-.PHONY: test-abi test-live build run test lint clean server-image server
+.PHONY: test-rt test-abi test-live build run test lint clean server-image server
 
 build:
 	cargo build --release
@@ -11,7 +11,13 @@ build:
 run: build
 	tools/qemu.sh $(KERNEL) "$(INITRD)" "$(CMDLINE)"
 
-test: build
+# Exercise scheduler accounting with simulated timestamps on the host.
+test-rt:
+	mkdir -p build
+	rustc --edition=2024 --test kernel/src/task/rt.rs -o build/test-rt
+	build/test-rt
+
+test: build test-rt
 	python3 tests/test_mkrootfs.py
 	python3 tests/test_runner.py
 	tests/build.sh
