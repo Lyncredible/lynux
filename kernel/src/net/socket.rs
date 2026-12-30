@@ -1233,6 +1233,8 @@ struct RxMeta {
     port: u16,
     /// TTL (hop limit) and TOS (traffic class), when seen arriving.
     hops: Option<(u8, u8)>,
+    /// IPv6's traffic class and flow label as they came (0: not known).
+    flow: [u8; 4],
     sent: super::rxmeta::Sent,
     /// It is several of a send's datagrams, of this size (0: no).
     gro: u16,
@@ -1286,6 +1288,10 @@ impl InetSocket {
         let on = {
             let st = self.st.lock();
             let o = |l, n| st.opts.get(&(l, n)).is_some_and(|&v| v != 0);
+            let kept = |n| {
+                (self.timeouts.opts.kept(IPPROTO_IPV6, n))
+                    .is_some_and(|v| v.iter().any(|&b| b != 0))
+            };
             [
                 o(0, 8),
                 self.v6 && o(IPPROTO_IPV6, IPV6_RECVPKTINFO),
@@ -1295,6 +1301,11 @@ impl InetSocket {
                 self.v6 && o(IPPROTO_IPV6, IPV6_RECVTCLASS),
                 o(0, IP_RECVORIGDSTADDR),
                 self.v6 && o(IPPROTO_IPV6, IPV6_RECVORIGDSTADDR),
+                // Kept with the other IPv6 options: IPV6_FLOWINFO,
+                // IPV6_2292PKTINFO, IPV6_2292HOPLIMIT.
+                self.v6 && kept(11),
+                self.v6 && kept(2),
+                self.v6 && kept(8),
             ]
         };
         let v4_of = |a: IpAddress| match a {
@@ -1344,6 +1355,23 @@ impl InetSocket {
             if on[5] {
                 anc.extra
                     .push((IPPROTO_IPV6, 67, (tos as i32).to_ne_bytes().to_vec())); // IPV6_TCLASS
+            }
+            // ip6_datagram_recv_specific_ctl's order: the flow information
+            // if any, then RFC 2292's.
+            if on[8] && m.flow != [0; 4] {
+                anc.extra
+                    .push((IPPROTO_IPV6, IPV6_FLOWINFO, m.flow.to_vec()));
+            }
+            if on[9]
+                && let IpAddress::Ipv6(a) = dst
+            {
+                let mut d = a.octets().to_vec();
+                d.extend_from_slice(&ifindex.to_le_bytes());
+                anc.extra.push((IPPROTO_IPV6, 2, d)); // IPV6_2292PKTINFO
+            }
+            if on[10] {
+                anc.extra
+                    .push((IPPROTO_IPV6, 8, (ttl as i32).to_ne_bytes().to_vec())); // IPV6_2292HOPLIMIT
             }
             if on[7]
                 && let IpAddress::Ipv6(a) = dst
@@ -3086,6 +3114,7 @@ impl InetSocket {
                             },
                             port: to.port,
                             hops,
+                            flow: [0; 4],
                             sent: d.sent,
                             gro: match d.sent.train.1 {
                                 size if d.data.len() > size as usize => size,
@@ -3138,6 +3167,7 @@ impl InetSocket {
                     };
                     let note = r.as_ref().ok().and_then(|r| super::rxmeta::take(r.3, peek));
                     let hops = note.map(|n| (n.ttl, n.tos));
+                    let flow = note.map_or([0; 4], |n| n.flow);
                     let via_lo = note.is_some_and(|n| n.via_lo);
                     let id = r.as_ref().map_or(0, |r| r.3);
                     let r = r.map(|(d, from, dst, _)| (d, from, dst));
@@ -3196,6 +3226,7 @@ impl InetSocket {
                                 dst: dst.map(|a| (a, spec.unwrap_or(a), ifindex(a))),
                                 port: to.port,
                                 hops,
+                                flow,
                                 sent: note.map(|n| n.sent).unwrap_or_default(),
                                 gro: if parts > 1 { train.1 } else { 0 },
                                 group_from: None,

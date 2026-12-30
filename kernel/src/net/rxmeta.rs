@@ -37,6 +37,9 @@ pub enum Csum {
 pub struct Note {
     pub ttl: u8,
     pub tos: u8,
+    /// IPv6: the header's traffic class and flow label, as it is in the
+    /// packet (IPV6_FLOWINFO).
+    pub flow: [u8; 4],
     /// It arrived through lo for an address lo doesn't own.
     pub via_lo: bool,
     pub sent: Sent,
@@ -62,6 +65,7 @@ pub fn record(f: &[u8], via_lo: bool, sent: Sent) -> u32 {
         return 0;
     }
     let ip = &f[14..];
+    let mut flow = [0u8; 4];
     let (ttl, tos) = match be16(&f[12..14]) {
         // Fragments are reassembled by smoltcp: not noted.
         0x0800
@@ -73,6 +77,7 @@ pub fn record(f: &[u8], via_lo: bool, sent: Sent) -> u32 {
             (ip[8], ip[1])
         }
         0x86dd if ip.len() >= 48 && ip[0] >> 4 == 6 && ip[6] == 17 => {
+            flow = [ip[0] & 0x0f, ip[1], ip[2], ip[3]];
             (ip[7], (ip[0] << 4) | (ip[1] >> 4))
         }
         _ => return 0,
@@ -88,6 +93,7 @@ pub fn record(f: &[u8], via_lo: bool, sent: Sent) -> u32 {
     let n = Note {
         ttl,
         tos,
+        flow,
         via_lo,
         sent,
         peeked: false,
