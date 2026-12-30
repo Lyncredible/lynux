@@ -215,8 +215,10 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
   Linux only in values that change from run to run, TCP_REPAIR (EPERM here),
   IP_MSFILTER on raw sockets, IPv6 option 32 and NETLINK_LIST_MEMBERSHIPS's
   length.
+- [x] PACKET_VNET_HDR and PACKET_VNET_HDR_SZ on V1 and V2 receive rings.
+  `vnethdr` compares offsets, captured length and checksum metadata with Linux.
+- [ ] Check virtio headers on V3 rings and undersized frames against Linux.
 - [ ] PACKET_TX_RING (EINVAL for a short request, else ENOPROTOOPT); a header
-  asking for GSO (EINVAL); the header with a receive ring (EINVAL here,
-  Linux takes V1 and V2 rings). A checksum left partial (loopback TCP and
+  asking for GSO (EINVAL). A checksum left partial (loopback TCP and
   UDP, or a sent header's) holds the finished sum here, only the
   pseudo-header's on Linux.

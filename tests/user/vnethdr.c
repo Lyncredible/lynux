@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <linux/filter.h>
 #include <unistd.h>
@@ -57,5 +58,30 @@ int main(void) {
       z[6] = 19; errno = 0; say("a checksum at 19", sendto(p, z, 10 + 22, 0, (void *)&to, sizeof to)); z[0] = 0, z[6] = 0; z[2] = 40; errno = 0; say("hdr_len past the end", sendto(p, z, 10 + 22, 0, (void *)&to, sizeof to)); z[2] = 22; errno = 0; say("hdr_len at the end", sendto(p, z, 10 + 22, 0, (void *)&to, sizeof to)); drain(p, "seen", 10); z[2] = 0; z[1] = 1; errno = 0; say("GSO", sendto(p, z, 10 + 22, 0, (void *)&to, sizeof to)); drain(p, "seen", 10); }
     { unsigned char z[64] = {0}; z[0] = 1, z[6] = 34, z[8] = 2; memcpy(z + 22, "\x08\x00", 2); unsigned char ic[] = {0x45, 0, 0, 28, 0, 0, 0x40, 0, 64, 1, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1, 8, 0, 0, 0, 0x12, 0x34, 0, 1}; memcpy(z + 24, ic, sizeof ic); unsigned t = 0; for (int i = 0; i < 20; i += 2) t += z[24 + i] << 8 | z[25 + i]; t = (t & 0xffff) + (t >> 16); t = ~t & 0xffff; z[34] = t >> 8, z[35] = t;
       n = sendto(p, z, 24 + sizeof ic, 0, (void *)&to, sizeof to); printf("  an echo, its checksum asked for: %d\n", n); drain(p, "seen", 10); }
+    /* Receive rings place the virtio header immediately before tp_mac. */
+    for (int v = TPACKET_V1; v <= TPACKET_V2; v++) {
+        int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP));
+        int sz = v == TPACKET_V1 ? 10 : 12;
+        struct tpacket_req req = {4096, 1, 2048, 2};
+        if (bind(fd, (void *)&a, sizeof a) ||
+            setsockopt(fd, SOL_PACKET, PACKET_VERSION, &v, sizeof v) ||
+            setsockopt(fd, SOL_PACKET, PACKET_VNET_HDR_SZ, &sz, sizeof sz) ||
+            setsockopt(fd, SOL_PACKET, PACKET_RX_RING, &req, sizeof req)) {
+            perror("ring setup");
+            return 1;
+        }
+        unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (page == MAP_FAILED) return 1;
+        sendto(l, "hello", 5, 0, (void *)&u4, sizeof u4);
+        struct tpacket_hdr *h = (void *)page;
+        struct tpacket2_hdr *h2 = (void *)page;
+        int mac = v ? h2->tp_mac : h->tp_mac;
+        if (mac < sz || mac > 2000) return 1;
+        printf("  ring V%d mac %d net %d snap %u\n", v + 1, mac,
+               v ? h2->tp_net : h->tp_net, v ? h2->tp_snaplen : h->tp_snaplen);
+        head("ring", page + mac - sz, sz, sz);
+        munmap(page, 4096);
+        close(fd);
+    }
     puts("TEST PASS vnethdr"); return 0;
 }
