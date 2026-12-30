@@ -34,6 +34,9 @@ const ECHO_REPLY6: u8 = 129;
 /// Identifiers in use, with their socket counts: (namespace, IPv6,
 /// identifier). Autobind avoids them; an explicit bind may share one, as
 /// Linux allows.
+/// When each ping socket took its identifier, in order (ping_get_port).
+static HASHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 static IDENTS: SpinLock<BTreeMap<(u64, bool, u16), u32>> = SpinLock::new(BTreeMap::new());
 
 type Reply = (Vec<u8>, Got);
@@ -241,6 +244,11 @@ impl IcmpSocket {
             s.raw_errors.insert(self.ino, who);
             let mut u = raw::Socket::new(Some(ver), Some(proto), buf(), buf());
             u.set_device(self.timeouts.opts.bound.clone());
+            u.set_ping(Some(raw::Ping {
+                ident: st.ident,
+                bound: st.bound,
+                since: HASHED.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            }));
             s.add_raw(u, &self.errors)
         });
         st.handle = Some(h);
@@ -521,6 +529,13 @@ impl SocketOps for IcmpSocket {
         st.ident_given = ident != 0;
         self.handle(&mut st)?;
         st.bound = (!ip.is_unspecified()).then_some(ip);
+        if let Some(h) = st.handle {
+            let bound = st.bound;
+            self.ns.with(|s| {
+                let u = s.sockets.get_mut::<raw::Socket>(h);
+                u.set_ping(u.ping().map(|p| raw::Ping { bound, ..p }));
+            });
+        }
         self.errors.set_ends(st.bound, None);
         Ok(())
     }

@@ -76,6 +76,15 @@ pub type PacketMetadata = crate::storage::PacketMetadata<PacketMeta>;
 /// A UDP packet ring buffer.
 pub type PacketBuffer<'a> = crate::storage::PacketBuffer<'a, PacketMeta>;
 
+/// Lynux: a ping socket's identifier, the address it is bound to, and
+/// when it took them (ping_get_port).
+#[derive(Debug, Clone, Copy)]
+pub struct Ping {
+    pub ident: u16,
+    pub bound: Option<IpAddress>,
+    pub since: u64,
+}
+
 /// A raw IP socket.
 ///
 /// A raw socket may be bound to a specific IP protocol, and owns
@@ -88,6 +97,8 @@ pub struct Socket<'a> {
     send_only: bool,
     /// Lynux: see `set_device`.
     pub(crate) device: crate::iface::Device,
+    /// Lynux: see `set_ping`.
+    pub(crate) ping: Option<Ping>,
     ip_version: Option<IpVersion>,
     ip_protocol: Option<IpProtocol>,
     rx_buffer: PacketBuffer<'a>,
@@ -124,6 +135,7 @@ impl<'a> Socket<'a> {
             peer: None,
             send_only: false,
             device: Default::default(),
+            ping: None,
             ip_version,
             ip_protocol,
             rx_buffer,
@@ -378,6 +390,17 @@ impl<'a> Socket<'a> {
     /// Lynux: receive only by this interface.
     pub fn set_device(&mut self, device: crate::iface::Device) {
         self.device = device;
+    }
+
+    /// Lynux: a ping socket's: it takes only echo replies to its identifier,
+    /// and only when it is the newest of those that would (ping_lookup).
+    pub fn set_ping(&mut self, ping: Option<Ping>) {
+        self.ping = ping;
+    }
+
+    /// Lynux: see `set_ping`.
+    pub fn ping(&self) -> Option<Ping> {
+        self.ping
     }
 
     /// Lynux: receive nothing.
