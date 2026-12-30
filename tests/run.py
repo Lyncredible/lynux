@@ -146,6 +146,8 @@ def run_one(name, t, verbose):
         return False, "missing %s (run tests/build.sh)" % needs
     if initrd and not os.path.isfile(initrd):
         return False, "missing %s (run tests/build.sh)" % initrd
+    if t.get("exact_image"):
+        return boot_test(name, t, verbose, initrd)
     slim = initrd and slim_initrd(name, t, initrd)
     if slim != initrd:
         try:
@@ -419,6 +421,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     sel = ap.add_mutually_exclusive_group()
     sel.add_argument("-k", default="", help="only names containing one of these (comma-separated)")
+    sel.add_argument("--image", nargs=2, metavar=("TEST", "INITRD"),
+                     help="boot one named test with this exact initramfs (no slimming)")
     sel.add_argument("--changed", nargs="?", const="origin/main", metavar="BASE",
                     help="only the tests for what differs from BASE (origin/main)")
     ap.add_argument("-j", type=int, default=default_jobs(), help="VMs at once (default: %(default)s)")
@@ -434,7 +438,13 @@ def main(argv=None):
     pats = a.k.split(",")
     if a.changed:
         pats = changed_patterns(a.changed) or [""]
-    todo = [n for n, t in TESTS.items() if any(p in n for p in pats) and (t["live"] or not a.live)]
+    if a.image:
+        name, image = a.image
+        if name not in TESTS or not image:
+            ap.error("--image requires an existing test name and an initramfs path")
+        todo = [name]
+    else:
+        todo = [n for n, t in TESTS.items() if any(p in n for p in pats) and (t["live"] or not a.live)]
     try:
         with open(TIMES) as f:
             times = json.load(f)
@@ -462,6 +472,9 @@ def main(argv=None):
     def timed(name):
         start = time.time()
         t = TESTS[name]
+        if a.image:
+            needs = None if t["needs"] == t["initrd"] else t["needs"]
+            t = dict(t, initrd=a.image[1], needs=needs, exact_image=True)
         if a.j > 1 and name not in ALONE:
             t = dict(t, timeout=3 * t["timeout"])  # sharing the CPUs
         return name, start, run_one(name, t, a.v)
