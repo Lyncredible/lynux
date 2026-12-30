@@ -862,54 +862,30 @@ pub fn set_mount_flags(f: &Arc<MntFlags>, ro: bool, attrs: u64) -> KResult<()> {
     Ok(())
 }
 
-/// Regular files open for writing (Linux's mount writer count): by File
-/// address, the path it was opened at and its st_dev. A mount or
-/// superblock with writers can't be made read-only.
-static WRITERS: SpinLock<alloc::collections::BTreeMap<usize, (String, u64)>> =
+/// An open file pins the mount it was opened on. Looking its original
+/// path up again could find another mount after move_mount, an overmount,
+/// or a change of namespace. A bind has a different mount on the same dev.
+static WRITERS: SpinLock<alloc::collections::BTreeMap<usize, Arc<MntFlags>>> =
     SpinLock::new(alloc::collections::BTreeMap::new());
 
-pub fn writer_opened(key: usize, path: &str, dev: u64) {
-    if (path.starts_with('/') && !path.starts_with("/memfd:")) || detached_id(path).is_some() {
-        WRITERS.lock().insert(key, (path.into(), dev));
+pub fn writer_opened(key: usize, mnt: Arc<MntFlags>) {
+    if mnt.own() & ATTR_INTERNAL == 0 {
+        WRITERS.lock().insert(key, mnt);
     }
 }
 
 pub fn writer_closed(key: usize) {
-    WRITERS.lock().remove(&key);
+    let _old = WRITERS.lock().remove(&key);
 }
 
-fn writers() -> Vec<(String, u64)> {
-    WRITERS.lock().values().cloned().collect()
+pub fn mount_has_writers(mnt: &Arc<MntFlags>) -> bool {
+    WRITERS.lock().values().any(|m| Arc::ptr_eq(m, mnt))
 }
 
-/// The namespace path of a file opened at `p`; Err(id) for a file under
-/// a mount made by the new mount API that is still detached.
-fn writer_abs(p: &str) -> Result<String, u64> {
-    match detached_id(p) {
-        Some((id, rest)) => match mnt_ref(id) {
-            Some(MntRef::Attached(t)) => Ok(abs_path(&t, &rest)),
-            _ => Err(id),
-        },
-        None => Ok(abs_path(&root_path(), p)),
-    }
-}
-
-/// A file on the mount at namespace path `target` is open for writing.
-pub fn mount_has_writers(target: &str) -> bool {
-    let id = mount_entry_at(target).id;
-    writers()
-        .iter()
-        .any(|(p, _)| writer_abs(p).is_ok_and(|a| mount_entry_at(&a).id == id))
-}
-
-/// A file on the detached mount `id` is open for writing.
-pub fn detached_has_writers(id: u64) -> bool {
-    writers().iter().any(|(p, _)| writer_abs(p) == Err(id))
-}
-
-/// A file on the filesystem `dev` is open for writing.
-pub fn sb_has_writers(dev: u64) -> bool {
-    writers().iter().any(|&(_, d)| d == dev)
+/// A read-only superblock must have neither writers nor inodes still
+/// waiting to be removed. A read-only bind needs only the first check.
+pub fn sb_busy_for_ro(dev: u64) -> bool {
+    super::tmpfs::has_unlinked(dev) || WRITERS.lock().values().any(|m| m.dev == dev)
 }
 
 /// Devices whose superblock is read-only (remount ro, fspick): every

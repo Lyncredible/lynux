@@ -33104,6 +33104,40 @@ def register(test):
         'TEST PASS tcpinfo',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Output as Linux 7.0's.
+    test("mntunlinked", "init=/tests/mntunlinked", [
+        'one link: ok',
+        'last link: EBUSY',
+        'bind remount: ok',
+        'reconfigure: EBUSY',
+        'blocks 256 readonly 0',
+        'after close: ok',
+        'removed directory: EBUSY',
+        'symlink path: EBUSY',
+        'replaced: EBUSY',
+        'mapping: EBUSY',
+        'after unmap: ok',
+        'linked tmpfile: ok',
+        'unlinked again: EBUSY',
+        'released: ok',
+        'TEST PASS mntunlinked',
+    ], initrd="build/rootfs-base.cpio")
+    test("mntwriters", "init=/tests/mntwriters", [
+        'writer: EBUSY',
+        'bind: ok',
+        'overmount: ok',
+        'covered: EBUSY',
+        'moved: EBUSY',
+        'moved bind remount: EBUSY',
+        'old name: ok',
+        'detached writer: EBUSY',
+        'source of clone: ok',
+        'attached writer: EBUSY',
+        'attached closed: ok',
+        'copied mount: ok',
+        'copied superblock: EBUSY',
+        'closed: ok',
+        'TEST PASS mntwriters',
+    ], initrd="build/rootfs-base.cpio")
     test("mntlocks", "init=/tests/mntlocks", [
         'noexec mmap exec: EPERM',
         'noexec exec: EACCES',

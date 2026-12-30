@@ -24,5 +24,8 @@
 - Tests: `mountapi` (C; the read-only sections match Linux), `mountcli` (mount(8): bind,
   ro bind remount, move, remount ro/rw). Ubuntu's libmount is built without
   the fd-based API, so mount(8) itself still uses mount(2).
+- [x] Count writers on their original mount through moves, overmounts,
+  namespace copies and attachment of a detached tree. `mntwriters` checks
+  per-mount and filesystem-wide EBUSY against Linux 7.0.
 - Not done: MOVE_MOUNT_BENEATH, AT_RECURSIVE clones of submounts, idmapped
-  mounts, nosuid/nodev/noexec enforcement.
+  mounts. See [116](116-atime-mount-flags.md) for mount flags.

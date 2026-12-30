@@ -46,5 +46,8 @@
 - [ ] An ext filesystem mounted ro without a type: Linux skips the unknown
   ro_compat features when it picks one.
 - [ ] ext: a ro boot leaves the orphan list alone (Linux cleans it), also when
-  remounted rw later; remounting a tmpfs ro with a deleted file in use is
-  EBUSY on Linux.
+  remounted rw later.
+- [x] Remounting tmpfs read-only fails with EBUSY until its last removed
+  inode is released. A bind may still become read-only. Test `mntunlinked`
+  checks hard links, O_PATH, replacement, an outstanding mapping, and that
+  a failed fsconfig reconfigure leaves the size and flags unchanged.

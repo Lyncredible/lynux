@@ -230,7 +230,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         // MS_BIND: this mount's flag only. Otherwise the superblock too.
         if flags & MS_BIND == 0 {
             path::sb_admin(dev)?;
-            if ro && !path::sb_ro(dev) && path::sb_has_writers(dev) {
+            if ro && !path::sb_ro(dev) && path::sb_busy_for_ro(dev) {
                 return Err(EBUSY);
             }
             // tmpfs: new size and inode limits from the data string.
@@ -252,7 +252,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             }
             path::set_sb_ro(dev, ro);
         }
-        if ro && !info.ro && path::mount_has_writers(&info.target) {
+        if ro && !info.ro && path::mount_has_writers(&t.mnt) {
             return Err(EBUSY);
         }
         // The access time flags stay unless one is given.
