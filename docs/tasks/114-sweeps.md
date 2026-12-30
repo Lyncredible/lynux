@@ -185,8 +185,10 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
   path MTU is learnt from ICMP errors or taken from a route's metrics.
 - [x] An ICMP error finds its socket past the IPv6 extension headers of the
   packet it quotes, and by SO_BINDTODEVICE. Test `icmpdev` matches Linux.
-- [ ] An echo reply goes to every ping socket with its identifier, on Linux
-  to the newest alone.
+- [x] An echo reply goes to the newest ping socket with its identifier
+  that is bound to no address or the one it came to (ping_lookup); ping
+  sockets share identifiers, as made with SO_REUSEADDR. Test `pingident`
+  matches Linux.
 - [x] A TCP connection whose local address is removed goes on once it is back; what
   it received can be read meanwhile (test `tcpaddr`).
 - [x] Connecting or sending from an IPv4 address that is gone is ENETUNREACH; from

@@ -1228,11 +1228,40 @@ impl InterfaceInner {
         let mut handled_by_raw_socket = false;
 
         let by_lo = self.came_by_lo(ip_repr);
+        // Lynux: an echo reply goes to the newest ping socket with its
+        // identifier, bound to none or the address it came to.
+        let reply = match ip_repr.version() {
+            IpVersion::Ipv4 => 0,
+            IpVersion::Ipv6 => 129,
+        };
+        let ident = (ip_payload.len() >= 8 && ip_payload[0] == reply)
+            .then(|| u16::from_be_bytes([ip_payload[4], ip_payload[5]]));
+        let dst = ip_repr.dst_addr();
+        let pinged = |r: &raw::Socket| {
+            r.ping
+                .filter(|p| Some(p.ident) == ident && p.bound.is_none_or(|b| b == dst))
+                .filter(|_| r.device.takes(by_lo) && r.accepts(ip_repr))
+                .map(|p| p.since)
+        };
+        let newest = match ident {
+            Some(_) => sockets
+                .items()
+                .filter_map(|i| match &i.socket {
+                    crate::socket::Socket::Raw(r) => pinged(r),
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                })
+                .max(),
+            None => None,
+        };
         // Pass every IP packet to all raw sockets we have registered.
         for raw_socket in sockets
             .items_mut()
             .filter_map(|i| raw::Socket::downcast_mut(&mut i.socket))
         {
+            if raw_socket.ping.is_some() && (newest.is_none() || pinged(raw_socket) != newest) {
+                continue;
+            }
             if raw_socket.device.takes(by_lo) && raw_socket.accepts(ip_repr) {
                 raw_socket.process(ip_repr, header, ip_payload, by_lo);
                 handled_by_raw_socket = true;
