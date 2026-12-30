@@ -48,10 +48,16 @@ pub fn as_real_ids<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Linux path_noexec: neither a bind nor changing mount attributes
+/// can make procfs or sysfs executable.
+pub fn noexec(n: &dyn Node, mnt: u64) -> bool {
+    mnt & super::path::ATTR_NOEXEC != 0 || n.sb_noexec()
+}
+
 /// exec permission on a program or interpreter: a regular file with
 /// execute permission, on a mount (with flags `mnt`) without noexec.
 pub fn may_exec(n: &dyn Node, mnt: u64) -> KResult<()> {
-    if n.kind() != Kind::File || mnt & super::path::ATTR_NOEXEC != 0 {
+    if n.kind() != Kind::File || noexec(n, mnt) {
         return Err(EACCES);
     }
     check(n, MAY_EXEC)

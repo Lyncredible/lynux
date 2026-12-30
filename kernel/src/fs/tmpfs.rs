@@ -967,6 +967,14 @@ impl Node for TmpNode {
         }
     }
 
+    fn sb_noexec(&self) -> bool {
+        self.sysfs
+    }
+
+    fn mmap_check(&self, _off: u64, _len: u64) -> KResult<()> {
+        if self.sysfs { Err(ENODEV) } else { Ok(()) }
+    }
+
     fn kind(&self) -> Kind {
         Kind::from_mode(self.meta.lock().mode)
     }

@@ -19,8 +19,11 @@
   parents. Test: `pseudodd` (matches Linux).
 - [x] The root mount is remounted like any other, from a `ro` boot too. Tests:
   `rootmnt` (matches Linux), `diskroot-ro`.
-- [ ] proc and sysfs never allow exec on
-  Linux (SB_I_NOEXEC); MS_REC and AT_RECURSIVE change one mount.
+- [x] Procfs and sysfs deny execution and executable mappings even without
+  MS_NOEXEC (SB_I_NOEXEC). Ordinary attributes reject mmap with ENODEV,
+  while proc_reg_mmap without a handler returns EIO. Test `pseudomap`
+  checks access, exec, mmap and the target of /proc/self/exe on Linux 7.0.
+- [ ] MS_REC and AT_RECURSIVE change only one mount.
 - [x] Creating a file needs the caller's IDs mapped in the filesystem's user
   namespace (EOVERFLOW), and what exists is EEXIST before EROFS. O_TMPFILE is
   EROFS on a read-only mount. Tests: `idmapfs`, `idmapord` (match Linux).

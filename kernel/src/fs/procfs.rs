@@ -38,8 +38,30 @@ fn stat_of(ino: u64, mode: u32, size: u64) -> Stat {
     }
 }
 
+/// proc_reg_mmap without a handler returns EIO. The PID and sysctl
+/// operations omit mmap (ENODEV). /proc/PID/net entries use proc_reg
+/// despite sharing the PID inode range.
+pub(super) fn mmap_error(file: &dyn core::any::Any, ino: u64) -> Errno {
+    if let Some(s) = file.downcast_ref::<Snapshot>() {
+        return if s.src.proc_reg { EIO } else { ENODEV };
+    }
+    if is_pid_ino(ino)
+        || file.is::<Sysctl>()
+        || file.is::<NameFile>()
+        || file
+            .downcast_ref::<CtlFile>()
+            .is_some_and(|c| matches!(c.pos, CtlPos::SysNum | CtlPos::SysStr))
+    {
+        ENODEV
+    } else {
+        EIO
+    }
+}
+
 /// A read-only file whose content is generated when opened.
 struct GenFile {
+    /// A regular proc entry, with Linux's proc_reg_mmap wrapper.
+    proc_reg: bool,
     ino: u64,
     /// Permission bits; root's without an `owner`.
     mode: u32,
@@ -239,6 +261,11 @@ fn genf(ino: u64, f: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Arc<dyn No
     gen_with(ino, Polls::AsOthers, f)
 }
 
+/// A generated read-only /proc/sys entry.
+fn sys_readonly(ino: u64, f: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Arc<dyn Node> {
+    plain_file(ino, 0o444, f)
+}
+
 /// `genf`, `polls` as in `GenFile`.
 fn gen_with(
     ino: u64,
@@ -246,6 +273,7 @@ fn gen_with(
     f: impl Fn() -> Vec<u8> + Send + Sync + 'static,
 ) -> Arc<dyn Node> {
     Arc::new(GenFile {
+        proc_reg: true,
         ino,
         polls,
         mode: 0o444,
@@ -264,7 +292,17 @@ fn ok(
 
 /// A generated /proc/PID file with permission bits `mode`.
 fn pidf(ino: u64, mode: u32, f: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Arc<dyn Node> {
+    plain_file(ino, mode, f)
+}
+
+/// A generated file without the proc_reg operations.
+fn plain_file(
+    ino: u64,
+    mode: u32,
+    f: impl Fn() -> Vec<u8> + Send + Sync + 'static,
+) -> Arc<dyn Node> {
     Arc::new(GenFile {
+        proc_reg: false,
         ino,
         polls: Polls::AsOthers,
         mode,
@@ -3505,6 +3543,7 @@ impl MntFile {
     fn pinned(&self) -> KResult<Arc<GenFile>> {
         let (v, show) = (mnt_view(self.sel).ok_or(EINVAL)?, self.show);
         Ok(Arc::new(GenFile {
+            proc_reg: false,
             ino: self.ino,
             polls: self.polls,
             mode: self.mode,
@@ -4812,6 +4851,7 @@ impl NetFile {
         let ns = self.net.clone();
         let (name, dir) = (self.name, self.dir);
         Ok(Arc::new(GenFile {
+            proc_reg: true,
             ino: self.ino,
             polls: Polls::Always,
             mode: 0o444,
@@ -7237,6 +7277,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                 "irq" => irq_root(ino),
                 "mtrr" => Arc::new(MtrrFile { ino }),
                 "timer_list" => Arc::new(GenFile {
+                    proc_reg: true,
                     ino,
                     polls: Polls::AsOthers,
                     mode: 0o400,
@@ -7246,6 +7287,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                 }),
                 // No vmalloc: the kernel heap is in the direct map.
                 "vmallocinfo" => Arc::new(GenFile {
+                    proc_reg: true,
                     ino,
                     polls: Polls::AsOthers,
                     mode: 0o400,
@@ -7262,6 +7304,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                 "iomem" => Arc::new(ResFile { ino, io: false }),
                 "ioports" => Arc::new(ResFile { ino, io: true }),
                 "pagetypeinfo" => Arc::new(GenFile {
+                    proc_reg: true,
                     ino,
                     polls: Polls::AsOthers,
                     mode: 0o400,
@@ -7293,6 +7336,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     }),
                 }),
                 "slabinfo" => Arc::new(GenFile {
+                    proc_reg: true,
                     ino,
                     polls: Polls::AsOthers,
                     mode: 0o400,
@@ -8746,8 +8790,8 @@ fn sys_dir() -> Arc<dyn Node> {
                 }),
                 get: Arc::new(|n| {
                     Ok(match n {
-                        "osrelease" => genf(111, || b"6.8.0-lynux\n".to_vec()),
-                        "ostype" => genf(112, || b"Linux\n".to_vec()),
+                        "osrelease" => sys_readonly(111, || b"6.8.0-lynux\n".to_vec()),
+                        "ostype" => sys_readonly(112, || b"Linux\n".to_vec()),
                         "hostname" => name_file(
                             false,
                             CtlFile {
@@ -8788,7 +8832,7 @@ fn sys_dir() -> Arc<dyn Node> {
                                 }),
                             },
                         ),
-                        "ngroups_max" => genf(114, || b"65536\n".to_vec()),
+                        "ngroups_max" => sys_readonly(114, || b"65536\n".to_vec()),
                         "pid_max" => perf_ctl(115, |v| {
                             use core::sync::atomic::Ordering::Relaxed;
                             // Linux: RESERVED_PIDS + 1 to PID_MAX_LIMIT.
@@ -8812,7 +8856,7 @@ fn sys_dir() -> Arc<dyn Node> {
                             }
                             Ok(task::threads_max() as i64)
                         }),
-                        "cap_last_cap" => genf(116, || b"40\n".to_vec()),
+                        "cap_last_cap" => sys_readonly(116, || b"40\n".to_vec()),
                         "acct" => stored_ctl(120, "kernel/acct", "4\t2\t30", 3),
                         "perf_event_paranoid" => perf_ctl(122, |v| {
                             if let Some(v) = v {
@@ -8926,19 +8970,18 @@ fn sys_dir() -> Arc<dyn Node> {
                                         .collect()
                                 }),
                                 get: Arc::new(|n| match n {
-                                    "uuid" => Ok(genf(121, || {
+                                    "uuid" => Ok(sys_readonly(121, || {
                                         let mut b = [0u8; 16];
                                         crate::dev::fill_random(&mut b);
                                         uuid_text(b)
                                     })),
                                     // One id for the whole boot.
-                                    "boot_id" => Ok(genf(134, || uuid_text(boot_id()))),
+                                    "boot_id" => Ok(sys_readonly(134, || uuid_text(boot_id()))),
                                     // Linux 5.18+: the pool is always 256 bits.
-                                    "entropy_avail" | "poolsize" => {
-                                        Ok(genf(if n == "poolsize" { 135 } else { 136 }, || {
-                                            b"256\n".to_vec()
-                                        }))
-                                    }
+                                    "entropy_avail" | "poolsize" => Ok(sys_readonly(
+                                        if n == "poolsize" { 135 } else { 136 },
+                                        || b"256\n".to_vec(),
+                                    )),
                                     "urandom_min_reseed_secs" => Ok(perf_ctl(137, |v| {
                                         u64_ctl(&RESEED_SECS, v, i32::MIN as i64, i32::MAX as i64)
                                     })),
